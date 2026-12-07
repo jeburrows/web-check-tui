@@ -28,6 +28,7 @@ from textual.containers import VerticalScroll, Vertical
 from textual.binding import Binding
 from textual import on
 
+import advisories as adv
 from advisories import analyze, shodan_vulns, SEVERITIES
 
 
@@ -222,6 +223,28 @@ _SEV_STYLE = {  # severity -> (label, colour, icon), mirroring the web UI's advi
 }
 
 
+def _icon(sev: str) -> str:
+    _, c, i = _SEV_STYLE[sev]
+    return f"[{c}]{i}[/] "
+
+
+def _findings(rule, d) -> list:
+    """Run one advisory rule over a check's data, [] if the payload trips it up."""
+    try:
+        return rule(_dict(d))
+    except Exception:
+        return []
+
+
+def _grade(results, word: str = "", default: Optional[str] = None) -> str:
+    """web-check's per-row grading: icon for the worst rule finding whose title
+    mentions `word`, or for `default` when none does."""
+    # ponytail: matches on finding titles; renaming a rule title drops its icon
+    sevs = {r[0] for r in results if word.lower() in r[1].lower()}
+    sev = next((s for s in SEVERITIES if s in sevs), default)
+    return _icon(sev) if sev else ""
+
+
 def tab_advisories(data: dict) -> str:
     findings = analyze(data)
     L: list[str] = []
@@ -290,7 +313,11 @@ def tab_overview(data: dict) -> str:
         icon, c = ("✓", "green") if is_up else ("✗", "red")
         add(_section("STATUS"))
         add(f"  [{c}]{icon} {'Online' if is_up else 'Offline'}[/]  "
-            f"HTTP {code}  {rt:.0f} ms")
+            f"HTTP {code}  {_grade(_findings(adv.status, {'responseTime': rt}))}{rt:.0f} ms")
+        t = status.get("timings")
+        if isinstance(t, dict):
+            add("  [dim]" + "  ".join(f"{k} {v:.0f} ms" for k, v in t.items()
+                                      if isinstance(v, (int, float))) + "[/]")
         add("")
 
     # Redirects
@@ -300,6 +327,8 @@ def tab_overview(data: dict) -> str:
         for i, r in enumerate(redirects):
             prefix = "└─" if i == len(redirects) - 1 else "├─"
             add(f"  {prefix} [dim]{_esc(str(r))}[/]")
+        for sev, title, _ in _findings(adv.redirects, {"redirects": redirects}):
+            add(f"  {_icon(sev)}[white]{_esc(title)}[/]")
         add("")
 
     # Global rank
@@ -335,6 +364,8 @@ def tab_overview(data: dict) -> str:
                 add(f"  Canonical:   [dim]{_trunc(canonical, 72)}[/]")
             if desc:
                 add(f"  Description: [dim]{_trunc(desc, 72)}[/]")
+            for key, label in adv.SOCIAL_REQUIRED:
+                add(f"  {_icon('pass' if social.get(key) else 'warning')}[dim]{label}[/]")
             add("")
 
     # Carbon
@@ -400,7 +431,8 @@ def tab_security(data: dict) -> str:
             days = _parse_ssl_date(valid_to)
             dc = "green" if (days or 0) > 60 else "yellow" if (days or 0) > 14 else "red"
             day_str = f" [{dc}]({days} days)[/]" if days is not None else ""
-            add(f"  Valid to:   [white]{_esc(str(valid_to))}[/]{day_str}")
+            add(f"  Valid to:   {_grade(_findings(adv.ssl, {'valid_to': valid_to}))}"
+                f"[white]{_esc(str(valid_to))}[/]{day_str}")
         bits = ssl.get("bits")
         curve = ssl.get("nistCurve") or ssl.get("asn1Curve") or ""
         if bits:
@@ -423,6 +455,9 @@ def tab_security(data: dict) -> str:
         header = hsts.get("hstsHeader") or ""
         if header:
             add(f"  Header: [dim]{_esc(str(header))}[/]")
+            found = _findings(adv.hsts, hsts)
+            add("  " + "  ".join(f"{_grade(found, w, 'pass')}[dim]{w}[/]"
+                                 for w in ("max-age", "includeSubDomains", "preload")))
         add("")
 
     # DNSSEC
@@ -459,10 +494,10 @@ def tab_security(data: dict) -> str:
             ("crossOriginResourcePolicy",  "Cross-Origin-Resource-Policy"),
             ("crossOriginEmbedderPolicy",  "Cross-Origin-Embedder-Policy"),
         ]
+        found = _findings(adv.http_security, http_sec)
         for key, label in header_map:
-            present = http_sec.get(key, False)
-            ic, cc = ("✓", "green") if present else ("✗", "red")
-            add(f"  [{cc}]{ic}[/] [dim]{label}[/]")
+            mark = _grade(found, label, "pass" if http_sec.get(key) else None)
+            add(f"  {mark or '[dim]·[/] '}[dim]{label}[/]")
         add("")
 
     # Cookies (shown here for their security flags: Secure / HttpOnly / SameSite)
@@ -492,6 +527,12 @@ def tab_security(data: dict) -> str:
         icon = "✓" if present else "⚠"
         add(_section("SECURITY.TXT"))
         add(f"  [{c}]{icon} {'Present' if present else 'Not present'}[/]")
+        if present:
+            for k, v in list(_dict(sec_txt.get("fields")).items())[:8]:
+                add(f"  [cyan]{_trunc(k, 24)}:[/] [dim]{_trunc(v, 64)}[/]")
+            for sev, title, _ in _findings(adv.security_txt, sec_txt):
+                if sev != "pass":
+                    add(f"  {_icon(sev)}[white]{_esc(title)}[/]")
         add("")
 
     # Firewall / WAF
@@ -530,6 +571,14 @@ def tab_security(data: dict) -> str:
             add(f"  [dim]⊘ URLhaus: {_esc(str(uh['error']))}[/]")
         elif (uh.get("query_status") or "").lower() == "no_results":
             add("  [green]✓ URLhaus: Not listed[/]")
+
+        net = threats.get("netApi") or {}
+        if net.get("listed_now") is True:
+            add(f"  [red]✗ NetAPI compromised feed: Listed since {_esc(str(net.get('first_seen')))}"
+                f" (matched {_esc(str(net.get('matched_value')))})[/]")
+        elif isinstance(net.get("listed_now"), bool):
+            add("  [green]✓ NetAPI compromised feed: Not listed"
+                f"{' now (previously listed)' if net.get('listed_ever') else ''}[/]")
         add("")
 
     # Block lists
@@ -550,21 +599,22 @@ def tab_security(data: dict) -> str:
         spf = _mail_txt(mail, "v=spf1")
         dmarc = _mail_txt(mail, "v=DMARC1")
         dkim = _mail_txt(mail, "v=DKIM1") or _mail_txt(mail, "k=rsa")
+        found = _findings(adv.mail_config, mail)
         add(_section("EMAIL SECURITY"))
-        add(f"  SPF:   [{'green' if spf else 'yellow'}]"
-            f"{'✓ Present' if spf else '⚠ Not found'}[/]")
-        add(f"  DKIM:  [{'green' if dkim else 'yellow'}]"
-            f"{'✓ Present' if dkim else '⚠ Not found'}[/]")
+        add(f"  SPF:   {_grade(found, 'SPF')}{'Present' if spf else 'Not found'}")
+        add(f"  DKIM:  {_grade(found, 'DKIM')}{'Present' if dkim else 'Not found'}")
         if dmarc:
             policy = ""
             for part in dmarc.split(";"):
                 if part.strip().startswith("p="):
                     policy = part.strip()[2:].strip().lower()
-            pc = "green" if policy in ("reject", "quarantine") else "yellow"
             note = " [dim](monitor only — no enforcement)[/]" if policy == "none" else ""
-            add(f"  DMARC: [{pc}]✓ Present[/]  [dim]p={_esc(policy or '?')}[/]{note}")
+            add(f"  DMARC: {_grade(found, 'DMARC')}Present  [dim]p={_esc(policy or '?')}[/]{note}")
         else:
-            add("  DMARC: [yellow]⚠ Not found[/]")
+            add(f"  DMARC: {_grade(found, 'DMARC')}Not found")
+        for sev, title, _ in found:
+            if "MTA-STS" in title or "TLS-RPT" in title:
+                add(f"  {_icon(sev)}[dim]{_esc(title)}[/]")
         if spf:
             add(f"  [dim]{_trunc(spf, 72)}[/]")
         add("")
@@ -754,7 +804,6 @@ def tab_network(data: dict) -> str:
         3389: "RDP", 5060: "SIP", 5900: "VNC",
         8080: "HTTP Alt", 8443: "HTTPS Alt", 8888: "Jupyter",
     }
-    RISKY_PORTS = {21, 22, 23, 3306, 3389, 5900}
 
     ip = _dict(data.get("get-ip"))
     if ip:
@@ -819,11 +868,11 @@ def tab_network(data: dict) -> str:
         open_ports = sorted(ports.get("openPorts", []))
         add(_section(f"OPEN PORTS  ({len(open_ports)} open)"))
         if open_ports:
+            found = _findings(adv.ports, ports)
             for p in open_ports:
                 label = PORT_LABELS.get(p, "")
-                c = "yellow" if p in RISKY_PORTS else "green"
                 lbl = f"  [dim]({label})[/]" if label else ""
-                add(f"  [{c}]■[/] [white]{p}[/]{lbl}")
+                add(f"  {_grade(found, f'Port {p} open') or '[green]■[/] '}[white]{p}[/]{lbl}")
         else:
             add("  [dim]None found[/]")
         add("")
@@ -833,7 +882,8 @@ def tab_network(data: dict) -> str:
     if headers:
         add(_section("HTTP RESPONSE HEADERS"))
         for k, v in sorted(headers.items()):
-            add(f"  [cyan]{_esc(str(k))}:[/] [dim]{_trunc(str(v), 72)}[/]")
+            add(f"  {_grade(_findings(adv.headers, {str(k).lower(): v}))}"
+                f"[cyan]{_esc(str(k))}:[/] [dim]{_trunc(str(v), 72)}[/]")
         add("")
 
     # Trace route — API returns {"result": [{"<ip>": [rtt_ms, ...]}, ...]}
@@ -1082,15 +1132,18 @@ def tab_tech(data: dict) -> str:
     # Robots.txt
     robots = data.get("robots-txt") or {}
     if robots:
-        present = robots.get("isPresent", False) or bool(robots.get("content"))
+        rules = [r for r in robots.get("robots") or [] if isinstance(r, dict)]
+        present = robots.get("isPresent", False) or bool(robots.get("content")) or bool(rules)
         add(_section("ROBOTS.TXT"))
         c = "green" if present else "yellow"
         add(f"  [{c}]{'Present' if present else 'Not found'}[/]")
-        content = robots.get("content") or ""
-        if content:
-            for line in content.splitlines()[:20]:
-                if line.strip():
-                    add(f"  [dim]{_esc(line)}[/]")
+        lines = (robots.get("content") or "").splitlines() or [
+            f"{r.get('lbl')}: {r.get('val')}" for r in rules]
+        for line in [l for l in lines if l.strip()][:20]:
+            add(f"  [dim]{_esc(line)}[/]")
+        if "llmsTxt" in robots:
+            add(f"  [{'green' if robots['llmsTxt'] else 'dim'}]llms.txt: "
+                f"{'Present' if robots['llmsTxt'] else 'Not found'}[/]")
         add("")
 
     # Sitemap

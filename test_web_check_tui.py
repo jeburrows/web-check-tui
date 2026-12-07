@@ -105,7 +105,29 @@ def test_endpoint_map_covers_rendered_keys():
     assert not missing, f"no live endpoint for: {missing}"
 
 
+def test_rows_graded_by_rules():
+    # Row icons come from advisory titles, so a renamed title would silently drop them
+    sec = w.tab_security({
+        "hsts": {"hstsHeader": "max-age=600; includeSubDomains"},
+        "http-security": {"contentSecurityPolicy": "script-src 'unsafe-inline'"},
+        "security-txt": {"isPresent": True, "isPgpSigned": True, "fields": {"Expires": "2001-01-01"}},
+        "mail-config": {"txtRecords": [["v=DMARC1; p=none"]]},
+    })
+    assert "[yellow]▲[/] [dim]max-age" in sec            # under a year
+    assert "[green]✓[/] [dim]includeSubDomains" in sec
+    assert "[cyan]i[/] [dim]preload" in sec
+    assert "[yellow]▲[/] [dim]Content-Security-Policy" in sec
+    assert "[dark_orange]![/] [dim]X-Frame-Options" in sec  # missing, critical header
+    assert "no Contact field" in sec and "expired" in sec
+    assert "DMARC: [yellow]▲[/] Present" in sec          # monitor-only policy
+    net = w.tab_network({"ports": {"openPorts": [23, 443]}})
+    assert "[red]✗[/] [white]23" in net and "[green]■[/] [white]443" in net
+    _parse(sec)
+    _parse(net)
+
+
 if __name__ == "__main__":
+    test_rows_graded_by_rules()
     test_build_api_url()
     test_advisories_severity_and_order()
     test_safe_filename()

@@ -545,6 +545,13 @@ def threats(d: dict) -> list[Result]:
         out.append(_r("critical", "Listed on PhishTank"))
     if _dict(d.get("cloudmersive")).get("CleanResult") is False:
         out.append(_r("critical", "Cloudmersive flagged this site as unsafe"))
+    net = _dict(d.get("netApi"))
+    if net.get("listed_now") is True:
+        out.append(_r("critical", "Listed in the NetAPI compromised feed",
+                      f"Matched as {net.get('matched_value')}, listed since {net.get('first_seen')}"))
+    elif net.get("listed_ever") is True:
+        out.append(_r("info", "Previously listed in the NetAPI compromised feed",
+                      f"Last seen {net.get('last_seen')}"))
     return out or [_r("pass", "No threat feed matches")]
 
 
@@ -679,10 +686,12 @@ def status(d: dict) -> list[Result]:
     return out
 
 
+SOCIAL_REQUIRED = (("ogTitle", "OpenGraph Title"), ("ogDescription", "OpenGraph Description"),
+                   ("ogImage", "OpenGraph Image"), ("twitterCard", "Twitter Card"))
+
+
 def social_tags(d: dict) -> list[Result]:
-    required = (("ogTitle", "OpenGraph Title"), ("ogDescription", "OpenGraph Description"),
-                ("ogImage", "OpenGraph Image"), ("twitterCard", "Twitter Card"))
-    missing = [label for key, label in required if not d.get(key)]
+    missing = [label for key, label in SOCIAL_REQUIRED if not d.get(key)]
     if not missing:
         return [_r("pass", "Social share metadata complete")]
     return [_r("warning", f"Missing social tags: {len(missing)}",
