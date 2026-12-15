@@ -11,6 +11,7 @@ Usage:
 import json
 import argparse
 import sys
+import time
 import urllib.request
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -180,20 +181,48 @@ def _fetch_one(api_base: str, endpoint: str, scan_url: str, timeout: float) -> d
         return {"error": str(e)}
 
 
+def _fetch_polling(api_base: str, endpoint: str, scan_url: str, timeout: float,
+                   attempts: int = 6, delay: float = 30.0) -> dict:
+    """Like the web UI: re-fetch while the server answers {"pending": true}."""
+    for i in range(attempts):
+        r = _fetch_one(api_base, endpoint, scan_url, timeout)
+        if not (isinstance(r, dict) and r.get("pending")):
+            return r
+        if i < attempts - 1:
+            time.sleep(delay)
+    return {"error": "Timed out waiting for assessment"}
+
+
+# endpoints the server answers asynchronously
+POLLED = {"tls-labs"}
+
+
+# endpoints the web UI queries by resolved IP rather than by URL (Shodan rejects hostnames)
+IP_ENDPOINTS = {"location", "ports", "shodan"}
+
+
 def fetch_live(scan_url: str, api_base: str, timeout: float = 30.0,
                progress=None) -> dict:
     """Hit every endpoint concurrently, return the same dict shape as the JSON file."""
     data: dict = {}
+    # Resolve the IP first, like the web UI; on failure fall back to the URL
+    ip_res = _fetch_one(api_base, "get-ip", scan_url, timeout)
+    ip = ip_res.get("ip") if isinstance(ip_res, dict) else None
+    data["get-ip"] = ip_res
+    todo = {k: ep for k, ep in LIVE_ENDPOINTS.items() if k != "get-ip"}
+    if progress:
+        progress(1, len(LIVE_ENDPOINTS), "get-ip")
     with ThreadPoolExecutor(max_workers=10) as ex:
         futs = {
-            ex.submit(_fetch_one, api_base, ep, scan_url, timeout): key
-            for key, ep in LIVE_ENDPOINTS.items()
+            ex.submit(_fetch_polling if ep in POLLED else _fetch_one, api_base, ep,
+                      str(ip) if ip and ep in IP_ENDPOINTS else scan_url, timeout): key
+            for key, ep in todo.items()
         }
-        for i, fut in enumerate(as_completed(futs), 1):
+        for i, fut in enumerate(as_completed(futs), 2):
             key = futs[fut]
             data[key] = fut.result()
             if progress:
-                progress(i, len(futs), key)
+                progress(i, len(LIVE_ENDPOINTS), key)
     return data
 
 
@@ -1146,31 +1175,41 @@ def tab_tech(data: dict) -> str:
                 f"{'Present' if robots['llmsTxt'] else 'Not found'}[/]")
         add("")
 
-    # Sitemap
-    sitemap = data.get("sitemap") or {}
+    # Sitemap — API returns {urlset:{url:[{loc:[..],lastmod:[..],..}]}, sitemapindex:{sitemap:[{loc:[..]}]}}
+    sitemap = _dict(data.get("sitemap"))
     if sitemap:
-        present = sitemap.get("isFound", False) or bool(sitemap.get("url"))
-        url = _esc(str(sitemap.get("url") or ""))
-        add(_section("SITEMAP"))
-        c = "green" if present else "yellow"
-        add(f"  [{c}]{'Present' if present else 'Not found'}[/]")
-        if url:
-            add(f"  [dim]{url}[/]")
+        first = lambda x: str((x[0] if isinstance(x, list) and x else x) or "")
+        pages = [u for u in _dict(sitemap.get("urlset")).get("url") or [] if isinstance(u, dict)]
+        maps = [m for m in _dict(sitemap.get("sitemapindex")).get("sitemap") or [] if isinstance(m, dict)]
+        add(_section(f"SITEMAP  ({len(pages)} pages)" if pages else "SITEMAP"))
+        if not (pages or maps):
+            add(_note(sitemap) or "  [yellow]Not found[/]")
+        for m in maps[:10]:
+            add(f"  [cyan]index[/] [dim]{_trunc(first(m.get('loc')), 70)}[/]")
+        for u in pages[:15]:
+            mod = first(u.get("lastmod"))
+            add(f"  [white]{_trunc(first(u.get('loc')), 60)}[/]" + (f"  [dim]{_esc(mod)}[/]" if mod else ""))
+        if len(pages) > 15:
+            add(f"  [dim]… +{len(pages) - 15} more[/]")
         add("")
 
-    # Archives
-    archives = data.get("archives") or {}
-    count = archives.get("totalResults") or archives.get("count") or 0
-    first_seen = _esc(str(archives.get("firstSeen") or archives.get("oldest") or ""))
-    last_seen = _esc(str(archives.get("lastSeen") or archives.get("newest") or ""))
-    if count or first_seen:
+    # Archives (Wayback Machine)
+    arc = _dict(data.get("archives"))
+    if arc:
         add(_section("WEB ARCHIVES"))
-        if count:
-            add(f"  Snapshots:  [white]{count:,}[/]")
-        if first_seen:
-            add(f"  First seen: [dim]{first_seen}[/]")
-        if last_seen:
-            add(f"  Last seen:  [dim]{last_seen}[/]")
+        if not arc.get("firstScan"):
+            add(_note(arc) or "  [dim]No snapshots[/]")
+        else:
+            freq = _dict(arc.get("scanFrequency")).get("daysBetweenScans")
+            size = arc.get("averagePageSize")
+            for label, val in (("First scan", _fmt_date(str(arc["firstScan"]))),
+                               ("Last scan", _fmt_date(str(arc.get("lastScan") or ""))),
+                               ("Days archived", arc.get("daysArchived")),
+                               ("Changes", arc.get("changeCount")),
+                               ("Avg size", f"{size:,} bytes" if isinstance(size, int) else None),
+                               ("Avg gap", f"{freq} days" if freq is not None else None)):
+                if val not in (None, ""):
+                    add(f"  {label + ':':<14} [white]{_esc(str(val))}[/]")
         add("")
 
     return "\n".join(L)

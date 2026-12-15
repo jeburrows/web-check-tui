@@ -45,8 +45,10 @@ def test_markup_safe_against_hostile_data():
         "mail-config": {"mxRecords": [{"exchange": evil}], "mailServices": [{"provider": evil}],
                         "txtRecords": [["v=spf1 " + evil], ["v=DMARC1; p=none;"]]},
         "robots-txt": {"content": f"User-agent: {evil}"},
-        "sitemap": {"url": evil},
-        "archives": {"count": 3, "firstSeen": evil, "lastSeen": evil},
+        "sitemap": {"urlset": {"url": [{"loc": [evil], "lastmod": [evil]}, evil]},
+                    "sitemapindex": {"sitemap": [{"loc": [evil]}, evil]}},
+        "archives": {"firstScan": evil, "lastScan": evil, "daysArchived": 3, "changeCount": 1,
+                     "averagePageSize": 10, "scanFrequency": {"daysBetweenScans": 1.5}},
         "caa-records": {"records": [{"tag": evil, "value": evil, "critical": True}, evil]},
         "mixed-content": {"active": [evil], "passive": [evil], "forms": [evil],
                           "upgradeInsecureRequests": False, "thirdPartyScripts": 2,
@@ -126,7 +128,48 @@ def test_rows_graded_by_rules():
     _parse(net)
 
 
+def test_sitemap_archives_real_shape():
+    tech = w.tab_tech({
+        "sitemap": {"urlset": {"url": [{"loc": ["https://a.test/x"], "lastmod": ["2025-03-13"]}]}},
+        "archives": {"firstScan": "2010-01-02T03:04:05.000Z", "lastScan": "2025-01-01T00:00:00.000Z",
+                     "daysArchived": 40, "changeCount": 7, "averagePageSize": 1234,
+                     "scanFrequency": {"daysBetweenScans": 2.5}},
+    })
+    assert "SITEMAP  (1 pages)" in tech and "https://a.test/x" in tech
+    assert "Jan 02, 2010" in tech and "1,234 bytes" in tech and "2.5 days" in tech
+    assert "Not found" not in w.tab_tech({"sitemap": {"sitemapindex": {"sitemap": [{"loc": ["u"]}]}}})
+    _parse(tech)
+
+
+def test_pending_is_polled():
+    calls = []
+    real = w._fetch_one
+    w._fetch_one = lambda *a: calls.append(1) or ({"pending": True} if len(calls) < 3 else {"ok": 1})
+    try:
+        assert w._fetch_polling("b", "tls-labs", "u", 1, delay=0) == {"ok": 1} and len(calls) == 3
+        calls.clear()
+        w._fetch_one = lambda *a: calls.append(1) or {"pending": True}
+        assert "Timed out" in w._fetch_polling("b", "tls-labs", "u", 1, attempts=2, delay=0)["error"]
+    finally:
+        w._fetch_one = real
+
+
+def test_ip_endpoints_get_resolved_ip():
+    seen = {}
+    real = w._fetch_one
+    w._fetch_one = lambda base, ep, url, to: seen.__setitem__(ep, url) or ({"ip": "1.2.3.4"} if ep == "get-ip" else {})
+    try:
+        w.fetch_live("example.com", "http://x")
+    finally:
+        w._fetch_one = real
+    assert seen["shodan"] == seen["ports"] == seen["location"] == "1.2.3.4"
+    assert seen["ssl"] == "example.com"
+
+
 if __name__ == "__main__":
+    test_ip_endpoints_get_resolved_ip()
+    test_sitemap_archives_real_shape()
+    test_pending_is_polled()
     test_rows_graded_by_rules()
     test_build_api_url()
     test_advisories_severity_and_order()
