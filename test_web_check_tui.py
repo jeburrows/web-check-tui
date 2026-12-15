@@ -187,7 +187,17 @@ def test_whois_and_tls_audit_fields():
     _parse(tls)
 
 
+def test_mx_priority_is_escaped():
+    # A priority of 0 printed as raw "[0]" looked like a markup tag to some Textual versions
+    mx = {"priority": 0, "exchange": "mx.test"}
+    for out in (w.tab_dns({"dns": {"MX": [mx]}}), w.tab_tech({"mail-config": {"mxRecords": [mx]}})):
+        assert "\\[0]" in out and "[0] [white]" not in out.replace("\\[0]", "")
+        assert "[0] mx.test" in Content.from_markup(out).plain
+        _parse(out)
+
+
 if __name__ == "__main__":
+    test_mx_priority_is_escaped()
     test_whois_and_tls_audit_fields()
     test_ip_endpoints_get_resolved_ip()
     test_sitemap_archives_real_shape()

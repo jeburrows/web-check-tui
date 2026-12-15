@@ -746,7 +746,7 @@ def tab_dns(data: dict) -> str:
     if mx_records:
         add(_section("MX RECORDS"))
         for mx in sorted(mx_records, key=lambda x: x.get("priority", 0)):
-            add(f"  [{mx.get('priority', '?')}] [white]{_esc(str(mx.get('exchange', '')))}[/]")
+            add(f"  \\[{_esc(mx.get('priority', '?'))}] [white]{_esc(str(mx.get('exchange', '')))}[/]")
         add("")
 
     # NS
@@ -1213,7 +1213,7 @@ def tab_tech(data: dict) -> str:
                 continue
             prio = mx.get("priority", "")
             exch = _esc(str(mx.get("exchange", "")))
-            add(f"  MX [{prio}] [white]{exch}[/]")
+            add(f"  MX \\[{_esc(prio)}] [white]{exch}[/]")
 
         svcs = mail.get("mailServices") or []
         if svcs:
