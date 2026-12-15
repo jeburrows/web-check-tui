@@ -166,7 +166,29 @@ def test_ip_endpoints_get_resolved_ip():
     assert seen["ssl"] == "example.com"
 
 
+def test_whois_and_tls_audit_fields():
+    ov = w.tab_overview({"whois": {"domain": "a.test", "registrar": "R", "registrarUrl": "https://r.test",
+                                   "registrarIanaId": "146", "registryDomainId": "D1", "updated": "2025-01-02T00:00:00Z",
+                                   "registrarWhoisServer": "whois.r.test", "dnssec": "unsigned"}})
+    for needle in ("https://r.test", "146", "D1", "whois.r.test", "Jan 02, 2025", "unsigned"):
+        assert needle in ov, needle
+    ep = {"ipAddress": "1.1.1.1", "grade": "B", "gradeTrustIgnored": "A", "details": {
+        "bleichenbacher": 1, "ticketbleed": 3, "heartbleed": True, "poodleTls": 0, "hstsPolicy": {"status": "absent"},
+        "sims": {"results": [{"client": {"name": "Chrome", "platform": "Win", "version": "9"}, "errorCode": 0,
+                              "protocolId": 772, "suiteName": "TLS_X"},
+                             {"client": {"name": "IE"}, "errorCode": 1, "errorMessage": "nope"}]}}}
+    tls = w.tab_tls({"tls-security-audit": {"endpoints": [ep], "certs": [{"subject": "CN=a", "notAfter": 1790450322000}]}})
+    assert "ROBOT (Bleichenbacher): Not vulnerable" in tls          # 1 means safe, not vulnerable
+    assert "Ticketbleed: Similar bug found" in tls and "Heartbleed: Vulnerable" in tls
+    assert "POODLE (TLS): Not tested" in tls and "Not set" in tls and "Grade (trust ignored)" in tls
+    assert "Chrome (Win) 9" in tls and "TLS 1.3 TLS_X" in tls and "IE  [/][dim]nope" not in tls and "nope" in tls
+    assert "TLS CERTIFICATE (SSL LABS)" in tls
+    _parse(ov)
+    _parse(tls)
+
+
 if __name__ == "__main__":
+    test_whois_and_tls_audit_fields()
     test_ip_endpoints_get_resolved_ip()
     test_sitemap_archives_real_shape()
     test_pending_is_polled()

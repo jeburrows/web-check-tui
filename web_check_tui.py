@@ -311,10 +311,18 @@ def tab_overview(data: dict) -> str:
 
     add(_section("DOMAIN"))
     add(f"  [bold white]{_esc(str(name))}[/]")
+    pick = lambda k: domain.get(k) or whois.get(k) or ""
     if registrar:
-        add(f"  Registrar: [cyan]{_esc(str(registrar))}[/]")
+        add(f"  Registrar: [cyan]{_esc(str(registrar))}[/]"
+            + (f"  [dim]{_trunc(pick('registrarUrl'), 40)}[/]" if pick("registrarUrl") else ""))
+    for label, key in (("IANA ID", "registrarIanaId"), ("WHOIS srv", "registrarWhoisServer"),
+                       ("Registry ID", "registryDomainId")):
+        if pick(key):
+            add(f"  {label + ':':<10} [dim]{_trunc(str(pick(key)), 60)}[/]")
     if created:
         add(f"  Created:   [white]{_esc(_fmt_date(created))}[/]")
+    if pick("updated"):
+        add(f"  Updated:   [white]{_esc(_fmt_date(str(pick('updated'))))}[/]")
     if expires:
         days = _days_until(expires)
         c = "green" if (days or 0) > 90 else "yellow" if (days or 0) > 30 else "red"
@@ -322,6 +330,8 @@ def tab_overview(data: dict) -> str:
         add(f"  Expires:   [white]{_esc(_fmt_date(expires))}[/]{day_str}")
     if ns_list:
         add(f"  NS:        [dim]{_esc(', '.join(str(n) for n in ns_list[:4]))}[/]")
+    if pick("dnssec"):
+        add(f"  DNSSEC:    [dim]{_trunc(str(pick('dnssec')), 60)}[/]")
     # Domain lock status (EPP codes) — strip the trailing ICANN URL on each
     statuses = domain.get("status") or whois.get("status") or []
     if isinstance(statuses, str):
@@ -950,36 +960,37 @@ def tab_tls(data: dict) -> str:
             add("  [dim]SSL-Labs scan not finished — re-scan in a few minutes.[/]")
         add("")
 
-    VULN_KEYS = [
-        ("vulnBeast",         "BEAST"),
-        ("heartbleed",        "Heartbleed"),
-        ("poodle",            "POODLE"),
-        ("freak",             "FREAK"),
-        ("logjam",            "Logjam"),
-        ("drownVulnerable",   "DROWN"),
-        ("ticketbleed",       "Ticketbleed"),
-        ("bleichenbacher",    "Bleichenbacher"),
-        ("zombiePoodle",      "Zombie POODLE"),
-        ("goldenDoodle",      "Golden Doodle"),
+    # (key, label, {result: text} for SSL Labs codes that are neither safe nor vulnerable)
+    VULNS = [
+        ("heartbleed", "Heartbleed", {}), ("poodle", "POODLE (SSLv3)", {}),
+        ("poodleTls", "POODLE (TLS)", {}), ("zombiePoodle", "Zombie POODLE", {}),
+        ("goldenDoodle", "GOLDENDOODLE", {}), ("sleepingPoodle", "Sleeping POODLE", {}),
+        ("zeroLengthPaddingOracle", "Zero-Length Padding Oracle", {}),
+        ("freak", "FREAK", {}), ("logjam", "LOGJAM", {}), ("drownVulnerable", "DROWN", {}),
+        ("openSslCcs", "OpenSSL CCS Injection", {}),
+        ("openSSLLuckyMinus20", "OpenSSL Padding Oracle", {}),
+        ("bleichenbacher", "ROBOT (Bleichenbacher)", {4: "Inconsistent results"}),
+        ("ticketbleed", "Ticketbleed", {3: "Similar bug found"}),
     ]
+    # Everything the per-endpoint block displays, so identical configs can collapse
+    SHOWN = ["protocols", "suites", "sims", "forwardSecrecy", "hstsPolicy", "sessionResumption",
+             "ocspStapling", "renegSupport", "fallbackScsv", "hasSct", "httpForwarding",
+             "chaCha20Preference", "supportsAead", "supportsCBC", "compressionMethods",
+             "dhYsReuse", "dhUsesKnownPrimes", "ecdhParameterReuse", "httpStatusCode"
+             ] + [k for k, _, _ in VULNS]
 
-    def _signature(ep: dict) -> tuple:
+    def _signature(ep: dict) -> str:
         """Fingerprint the fields we display, so IPs with an identical TLS
         config collapse into one block (common behind a CDN/anycast)."""
         d = ep.get("details") or {}
-        suites = tuple(
-            s.get("name")
-            for g in (d.get("suites") or [])
-            for s in (g.get("list") or [])
-        )
-        protos = tuple((p.get("name"), p.get("version")) for p in (d.get("protocols") or []))
-        vulns = tuple(d.get(k) for k, _ in VULN_KEYS)
-        fails = tuple(sorted(
-            f"{(s.get('client') or {}).get('name')}/{(s.get('client') or {}).get('version')}"
-            for s in ((d.get("sims") or {}).get("results") or []) if s.get("errorCode")
-        ))
-        return (ep.get("grade"), ep.get("hasWarnings"), protos, suites,
-                vulns, d.get("ocspStapling"), fails)
+        return json.dumps([ep.get("grade"), ep.get("gradeTrustIgnored"), ep.get("hasWarnings"),
+                           [d.get(k) for k in SHOWN]], sort_keys=True, default=str)
+
+    def yn(v, bad: str = "yellow") -> str:
+        return "[green]Yes[/]" if v else f"[{bad}]No[/]"
+
+    def risk(v) -> str:
+        return "[yellow]Yes[/]" if v else "[green]No[/]"
 
     # Collapse endpoints that share an identical config, preserving first-seen order
     groups: dict[tuple, list] = {}
@@ -1035,44 +1046,120 @@ def tab_tls(data: dict) -> str:
                     break
             add("")
 
-        # Vulnerabilities
-        vuln_found = []
-        vuln_safe = []
-        for key, label in VULN_KEYS:
-            val = details.get(key)
-            if val is True or (isinstance(val, int) and val > 0):
-                vuln_found.append(label)
-            elif val is False or val == 0:
-                vuln_safe.append(label)
+        # Posture rows (mirrors the web UI's TLS security audit card)
+        fs = details.get("forwardSecrecy") or 0
+        fs_txt = ("[green]With all browsers[/]" if fs & 4 else "[yellow]With most modern browsers[/]" if fs & 2
+                  else "[yellow]Limited[/]" if fs & 1 else "[red]No[/]")
+        hp = _dict(details.get("hstsPolicy"))
+        if hp.get("status") == "present":
+            age = int(hp.get("maxAge") or 0)
+            days = round(age / 86400)
+            hsts_txt = (f"[{'green' if age >= 31536000 else 'yellow'}]{days:,} day{'' if days == 1 else 's'}"
+                        f"{' + includeSubDomains' if hp.get('includeSubDomains') else ''}[/]")
+        else:
+            hsts_txt = {"absent": "[red]Not set[/]", "invalid": "[red]Invalid[/]",
+                        "disabled": "[red]Disabled[/]"}.get(hp.get("status"))
+        sr = details.get("sessionResumption")
+        rn = details.get("renegSupport") or 0
+        if not rn:
+            rn_txt = "[green]Not supported[/]"
+        elif rn & 1:
+            rn_txt = "[yellow]Insecure client-initiated[/]"
+        else:
+            rn_txt = "[green]" + (", ".join(t for bit, t in ((2, "secure"), (4, "secure client-initiated"),
+                                                             (8, "server-required")) if rn & bit) or "unknown") + "[/]"
+        rows = [
+            ("Grade (trust ignored)", f"[white]{_esc(str(ep.get('gradeTrustIgnored')))}[/]"
+             if ep.get("gradeTrustIgnored") not in (None, ep.get("grade")) else None),
+            ("Forward secrecy", fs_txt),
+            ("HSTS", hsts_txt),
+            ("Session resumption", "[green]Supported[/]" if sr == 2
+             else "[yellow]IDs returned, not resumed[/]" if sr == 1 else "[dim]Not enabled[/]"),
+            ("OCSP stapling", yn(details.get("ocspStapling"), "dim")),
+            ("Renegotiation", rn_txt),
+            ("Fallback SCSV", yn(details.get("fallbackScsv"), "yellow")),
+            ("Cert transparency", yn(details.get("hasSct"), "red")),
+            ("Redirects to", f"[white]{_trunc(details['httpForwarding'], 50)}[/]"
+             if details.get("httpForwarding") else None),
+            ("ChaCha20 preferred", yn(details.get("chaCha20Preference"), "dim")),
+            ("AEAD ciphers", yn(details.get("supportsAead"), "red")),
+            ("Legacy CBC ciphers", risk(details.get("supportsCBC"))),
+            ("TLS compression", "[yellow]Supported (CRIME risk)[/]" if details.get("compressionMethods")
+             else "[green]Disabled[/]"),
+            ("Static DH key reuse", risk(details.get("dhYsReuse"))),
+            ("Weak DH primes", risk(details.get("dhUsesKnownPrimes") == 2)),
+            ("Static ECDH reuse", risk(details.get("ecdhParameterReuse"))),
+        ]
+        add("  [bold]Security posture:[/]")
+        for label, val in rows:
+            if val:
+                add(f"    {label + ':':<24} {val}")
+        add("")
 
-        if vuln_found or vuln_safe:
+        # Vulnerability checks. Booleans: True = vulnerable. SSL Labs codes:
+        # 1 safe, <1 not tested, >1 vulnerable (or a special case from the table).
+        vuln_rows = []
+        for key, label, others in VULNS:
+            v = details.get(key)
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                vuln_rows.append((label, "red" if v else "green", "Vulnerable" if v else "Not vulnerable"))
+            elif not isinstance(v, int) or v < 1:
+                vuln_rows.append((label, "dim", "Not tested"))
+            elif v in others:
+                vuln_rows.append((label, "yellow", others[v]))
+            else:
+                vuln_rows.append((label, "green" if v == 1 else "red",
+                                  "Not vulnerable" if v == 1 else "Vulnerable"))
+        if vuln_rows:
             add("  [bold]Vulnerability checks:[/]")
-            for label in vuln_found:
-                add(f"    [red]✗ {label}: Vulnerable[/]")
-            for label in vuln_safe:
-                add(f"    [green]✓ {label}: Not vulnerable[/]")
+            for label, c, txt in sorted(vuln_rows, key=lambda r: r[1] != "red"):
+                add(f"    [{c}]{'✗' if c == 'red' else '✓' if c == 'green' else '·'} {label}: {txt}[/]")
             add("")
 
-        # Handshake simulation — which clients can negotiate a connection
-        sims = (details.get("sims") or {}).get("results") or []
+        # Client compatibility — every simulated handshake, like the web UI
+        sims = [x for x in (details.get("sims") or {}).get("results") or [] if isinstance(x, dict)]
         if sims:
-            failed = [s for s in sims if s.get("errorCode")]
-            add("  [bold]Handshake simulation:[/]")
-            add(f"    [green]✓ {len(sims) - len(failed)} clients connected[/]"
-                f"   [{'red' if failed else 'green'}]"
-                f"{'✗' if failed else '✓'} {len(failed)} failed[/]")
-            for s in failed[:12]:
-                c = s.get("client") or {}
-                ver = _esc(str(c.get("version") or ""))
-                add(f"    [red]✗ {_esc(str(c.get('name', '?')))} {ver}[/]")
+            ok = [x for x in sims if x.get("errorCode") == 0]
+            add("  [bold]Client compatibility:[/]")
+            add(f"    [green]✓ {len(ok)} connect[/]   "
+                f"[{'yellow' if len(sims) > len(ok) else 'green'}]{len(sims) - len(ok)} fail[/]")
+            proto = {512: "SSL 2.0", 768: "SSL 3.0", 769: "TLS 1.0", 770: "TLS 1.1", 771: "TLS 1.2", 772: "TLS 1.3"}
+            for x in sims:
+                c = _dict(x.get("client"))
+                title = " ".join(str(t) for t in (c.get("name") or "Client",
+                                                   f"({c['platform']})" if c.get("platform") else "",
+                                                   c.get("version") or "") if t)
+                title = _esc(title + (" *" if c.get("isReference") else ""))
+                if x.get("errorCode") == 0:
+                    extra = " ".join(str(t) for t in (proto.get(x.get("protocolId")), x.get("suiteName")) if t)
+                    add(f"    [green]✓[/] [white]{title}[/]  [dim]{_trunc(extra, 60)}[/]")
+                else:
+                    why = x.get("alertDescription") or x.get("errorMessage") or "Handshake fails"
+                    add(f"    [yellow]✗[/] [white]{title}[/]  [dim]{_trunc(why, 50)}[/]")
             add("")
 
-        # Extra details
-        ocsp = details.get("ocspStapling", False)
-        add(f"  OCSP Stapling: [{'green' if ocsp else 'yellow'}]{'Enabled' if ocsp else 'Disabled'}[/]")
         http_status = details.get("httpStatusCode")
         if http_status:
             add(f"  HTTP status:   [dim]{http_status}[/]")
+        add("")
+
+    # Leaf certificate as SSL Labs saw it (the full chain list is in the Raw tab)
+    certs = [c for c in audit.get("certs") or [] if isinstance(c, dict)]
+    if certs:
+        c = certs[0]
+        add(_section(f"TLS CERTIFICATE (SSL LABS)  ({len(certs)} in chains)"))
+        ms = lambda t: datetime.fromtimestamp(t / 1000, timezone.utc).strftime("%b %d, %Y") \
+            if isinstance(t, (int, float)) else ""
+        for label, val in (("Subject", c.get("subject")), ("Issuer", c.get("issuerSubject")),
+                           ("Valid", f"{ms(c.get('notBefore'))} → {ms(c.get('notAfter'))}"),
+                           ("Key", f"{c.get('keyAlg', '')} {c.get('keySize', '')}".strip()),
+                           ("Signature", c.get("sigAlg")), ("Pin SHA-256", c.get("pinSha256"))):
+            if val:
+                add(f"  {label + ':':<12} [dim]{_trunc(str(val), 64)}[/]")
+        add(f"  Transparency: {yn(c.get('sct'), 'yellow')}   Issues: "
+            f"{'[green]None[/]' if not c.get('issues') else '[red]flagged[/]'}")
         add("")
 
     # TLS connection info
